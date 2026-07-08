@@ -973,18 +973,27 @@ func (t *txattrwalk) handle(cs *connState) message {
 			return linux.EINVAL
 		}
 		var buf []byte
-		var err error
 		if len(t.Name) > 0 {
-			buf, err = ref.file.GetXattr(t.Name)
-		} else {
-			var xattrs []string
-			xattrs, err = ref.file.ListXattrs()
-			if err == nil {
-				buf = []byte(strings.Join(xattrs, "\000") + "\000")
+			b, err := ref.file.GetXattr(t.Name)
+			if err != nil {
+				// A missing or unreadable attribute must be reported as ENODATA,
+				// not EINVAL. The kernel probes security.capability via
+				// Txattrwalk when executing a binary; it treats EINVAL as fatal
+				// (which breaks exec of ANY binary on a 9p mount) but ENODATA as
+				// "no such attribute, proceed" — matching diod and normal Linux
+				// filesystem semantics.
+				return linux.ENODATA
 			}
+			buf = b
+		} else {
+			xattrs, err := ref.file.ListXattrs()
+			if err != nil {
+				return err
+			}
+			buf = []byte(strings.Join(xattrs, "\000") + "\000")
 		}
-		if err != nil || uint32(len(buf)) > maximumLength {
-			return linux.EINVAL
+		if uint32(len(buf)) > maximumLength {
+			return linux.ERANGE
 		}
 		size = len(buf)
 		newRef := &fidRef{
