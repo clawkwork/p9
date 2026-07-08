@@ -3,6 +3,7 @@
 package localfs
 
 import (
+	"errors"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -133,22 +134,38 @@ func localToQid(_ string, fi os.FileInfo) (uint64, error) {
 	return q.(uint64), nil
 }
 
-// lock implements p9.File.Lock.
+// lock implements p9.File.Lock with whole-file advisory locking via flock.
+//
+// It maps the 9p lock type to the matching flock operation and, crucially,
+// releases on Unlock — the previous implementation ran LOCK_EX for every case
+// including Unlock, so a lock was never actually released. Locking is
+// non-blocking: on contention we report LockStatusBlocked (the client retries)
+// rather than blocking the request handler on LOCK_EX.
+//
+// The byte range (start/length) is not honored: flock is whole-file. flock is
+// also the correct primitive when a single server process serves many clients,
+// because flock locks are tied to the open file description (each fid has its
+// own), so distinct clients' fids conflict — whereas fcntl/POSIX locks are keyed
+// on (pid, inode) and would never conflict within one server process (and
+// macOS lacks OFD locks). Callers needing byte-range locks should not rely on
+// this.
 func (l *Local) lock(pid int, locktype p9.LockType, flags p9.LockFlags, start, length uint64, client string) (p9.LockStatus, error) {
+	var how int
 	switch locktype {
-	case p9.ReadLock, p9.WriteLock:
-		if err := unix.Flock(int(l.file.Fd()), unix.LOCK_EX); err != nil {
-			return p9.LockStatusError, nil
-		}
-
+	case p9.ReadLock:
+		how = unix.LOCK_SH | unix.LOCK_NB
+	case p9.WriteLock:
+		how = unix.LOCK_EX | unix.LOCK_NB
 	case p9.Unlock:
-		if err := unix.Flock(int(l.file.Fd()), unix.LOCK_EX); err != nil {
-			return p9.LockStatusError, nil
-		}
-
+		how = unix.LOCK_UN
 	default:
-		return p9.LockStatusOK, unix.ENOSYS
+		return p9.LockStatusError, unix.ENOSYS
 	}
-
+	if err := unix.Flock(int(l.file.Fd()), how); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return p9.LockStatusBlocked, nil
+		}
+		return p9.LockStatusError, nil
+	}
 	return p9.LockStatusOK, nil
 }
